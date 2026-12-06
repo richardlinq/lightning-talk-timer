@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>5:00 · LT Timer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Lightning Talk 倒计时器（单文件，离线可用）
+  用法：双击打开 → F 进全屏 → 空格开始
+  快捷键：空格 开始/暂停 · R 重置 · F 全屏 · M 声音开关 · 1-9 设定分钟数
+  自定义时长：URL 加 ?t=秒数 或 ?t=分:秒，如 lightning-talk-timer.html?t=3:00
+-->
+<style>
+  :root{ --g:#33ff33; --dim:#0e8a0e; --faint:#062f06; }
+  *{ margin:0; padding:0; box-sizing:border-box; }
+  html,body{ height:100%; }
+  body{
+    background:#000; color:var(--g);
+    font-family:ui-monospace,"SF Mono",Menlo,Monaco,"Courier New",monospace;
+    overflow:hidden; user-select:none; -webkit-user-select:none;
+  }
+  body.hidecursor{ cursor:none; }
+  /* CRT 扫描线 */
+  body::after{
+    content:""; position:fixed; inset:0; pointer-events:none; z-index:9;
+    background:repeating-linear-gradient(0deg, rgba(0,0,0,.28) 0 2px, transparent 2px 5px);
+  }
+  #prompt{ position:fixed; top:1.6vh; left:1.6vw; font-size:2.1vh; color:var(--dim); letter-spacing:.05em; z-index:2; }
+  #prompt .cur{ display:inline-block; width:.55em; background:var(--dim); animation:cur 1.1s step-end infinite; }
+  @keyframes cur{ 0%,49%{opacity:1} 50%,100%{opacity:0} }
+  main{ position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1vh; z-index:1; }
+  #time{
+    line-height:.95; font-weight:700; white-space:nowrap;
+    font-variant-numeric:tabular-nums;
+    text-shadow:0 0 1.2vw rgba(51,255,51,.55), 0 0 5vw rgba(51,255,51,.22);
+  }
+  #status{ font-size:3vh; min-height:4.2vh; color:var(--dim); letter-spacing:.35em; text-align:center; }
+  #hints{ position:fixed; bottom:3.6vh; width:100%; text-align:center; font-size:1.9vh; color:var(--dim); opacity:.9; transition:opacity .4s; z-index:2; }
+  #hints.hide{ opacity:0; }
+  #track{ position:fixed; left:0; right:0; bottom:0; height:1.5vh; background:var(--faint); z-index:2; }
+  #fill{ height:100%; width:100%; background:repeating-linear-gradient(90deg, var(--g) 0 .9vw, #000 .9vw 1.15vw); transition:width .12s linear; }
+  /* 最后 1 分钟：慢闪（1Hz） */
+  body.warn #time{ animation:blinkW 1s linear infinite; }
+  @keyframes blinkW{ 0%{opacity:1} 60%{opacity:1} 61%{opacity:.12} 100%{opacity:.12} }
+  /* 最后 10 秒：快闪（2.5Hz，低于光敏安全阈值 3Hz） */
+  body.critical #time{ animation:blinkC .4s linear infinite; }
+  @keyframes blinkC{ 0%{opacity:1} 49%{opacity:1} 50%{opacity:.05} 100%{opacity:.05} }
+  /* 暂停态盖过闪烁 */
+  body.paused #time{ opacity:.4; animation:none; }
+  /* 运行中冒号每秒脉动 */
+  body.running #time .col{ animation:colb 1s linear infinite; }
+  @keyframes colb{ 0%,100%{opacity:1} 50%{opacity:.3} }
+  body.warn #time .col, body.critical #time .col{ animation:none; }
+  /* 时间到：整屏反色闪 */
+  body.invert{ background:var(--g); }
+  body.invert #time{ color:#000; text-shadow:none; }
+  body.invert #status, body.invert #prompt, body.invert #hints{ color:#003300; }
+  body.invert #prompt .cur{ background:#003300; }
+  body.invert::after{ background:repeating-linear-gradient(0deg, rgba(255,255,255,.22) 0 2px, transparent 2px 5px); }
+</style>
+</head>
+<body>
+<div id="prompt">$ lt-timer --duration <span id="dur">5:00</span> --style crt <span class="cur">&nbsp;</span></div>
+<main>
+  <div id="time"></div>
+  <div id="status"></div>
+</main>
+<div id="hints">空格 开始/暂停 &nbsp;·&nbsp; R 重置 &nbsp;·&nbsp; F 全屏 &nbsp;·&nbsp; M 声音 &nbsp;·&nbsp; 1–9 设定分钟 &nbsp;·&nbsp; 点击屏幕也可开始/暂停</div>
+<div id="track"><div id="fill"></div></div>
+
+<script>
+(() => {
+  const body = document.body;
+  const timeEl = document.getElementById('time');
+  const statusEl = document.getElementById('status');
+  const fillEl = document.getElementById('fill');
+  const durEl = document.getElementById('dur');
+  const hintsEl = document.getElementById('hints');
+
+  let total = 300000;               // 默认 5 分钟（毫秒）
+  let remain = total;
+  let state = 'idle';               // idle | running | paused | finished
+  let endAt = 0, finishedAt = 0;
+  let lastText = '', lastShown = null;
+  let soundOn = false, ctx = null;
+  let wl = null, invertTimer = null, hideT = null;
+  let statusFlashText = '', statusFlashUntil = 0;
+
+  // URL 参数 ?t=180 或 ?t=3:00
+  const q = new URLSearchParams(location.search).get('t');
+  if (q) {
+    let sec = 0;
+    if (/^\d+:\d{1,2}$/.test(q)) { const [m, s] = q.split(':').map(Number); sec = m * 60 + s; }
+    else if (/^\d+$/.test(q)) sec = Number(q);
+    if (sec > 0 && sec <= 5999) total = remain = sec * 1000;
+  }
+
+  const fmtS = t => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+
+  function setText(txt) {
+    if (txt === lastText) return;
+    lastText = txt;
+    timeEl.innerHTML = txt.split('').map(c => c === ':' ? '<span class="col">:</span>' : c).join('');
+    timeEl.style.fontSize = `min(${(96 / (0.61 * txt.length)).toFixed(2)}vw, 90vh)`;
+  }
+
+  function render(now = performance.now()) {
+    let txt;
+    if (state === 'finished') txt = '+' + fmtS(Math.floor((now - finishedAt) / 1000));
+    else txt = fmtS(Math.ceil(remain / 1000));
+    setText(txt);
+
+    const secs = Math.ceil(remain / 1000);
+    const active = state === 'running' || state === 'paused';
+    const critical = active && secs <= 10;
+    body.classList.toggle('critical', critical);
+    body.classList.toggle('warn', active && secs <= 60 && !critical);
+
+    let st;
+    if (Date.now() < statusFlashUntil) st = statusFlashText;
+    else st = state === 'idle' ? 'READY · 按 空格 开始'
+        : state === 'paused' ? '‖ PAUSED'
+        : state === 'finished' ? '■ TIME UP ■' : '';
+    if (statusEl.textContent !== st) statusEl.textContent = st;
+
+    fillEl.style.width = (state === 'finished' ? 0 : Math.max(0, Math.min(1, remain / total)) * 100) + '%';
+    document.title = state === 'finished' ? 'TIME UP · LT Timer' : txt + ' · LT Timer';
+
+    if (state === 'running') {
+      const shown = Math.ceil(remain / 1000);
+      if (shown !== lastShown) {
+        lastShown = shown;
+        if (shown === 60) beep(700, .25, .12);
+        else if (shown <= 10 && shown >= 1) beep(1000, .07, .14);
+      }
+    }
+  }
+
+  function start() {
+    if (state === 'running') return;
+    if (state === 'finished') { reset(); return; }
+    ensureAudio();
+    endAt = performance.now() + remain;
+    lastShown = Math.ceil(remain / 1000);
+    state = 'running';
+    body.classList.add('running');
+    body.classList.remove('paused');
+    getWake(); poke(); render();
+  }
+  function pause() {
+    if (state !== 'running') return;
+    remain = Math.max(0, endAt - performance.now());
+    state = 'paused';
+    body.classList.remove('running');
+    body.classList.add('paused');
+    releaseWake(); poke(); render();
+  }
+  function reset() {
+    state = 'idle'; remain = total; lastShown = null;
+    clearInterval(invertTimer); invertTimer = null;
+    body.classList.remove('invert', 'running', 'paused', 'warn', 'critical');
+    releaseWake(); poke(); render();
+  }
+  function finish() {
+    remain = 0; state = 'finished'; finishedAt = performance.now();
+    body.classList.remove('running', 'warn', 'critical');
+    finalBeep();
+    invertTimer = setInterval(() => body.classList.toggle('invert'), 500);
+    poke(); render();
+  }
+  function setMinutes(min) {
+    total = min * 60000;
+    durEl.textContent = fmtS(min * 60);
+    reset();
+  }
+
+  setInterval(() => {
+    if (state === 'running') {
+      remain = endAt - performance.now();
+      if (remain <= 0) { finish(); return; }
+    }
+    render();
+  }, 100);
+
+  // ── 声音（默认关，按 M 开）──
+  function ensureAudio() {
+    if (ctx || !soundOn) return;
+    try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+  function beep(f, d, g) {
+    if (!soundOn || !ctx) return;
+    try {
+      const o = ctx.createOscillator(), gn = ctx.createGain();
+      o.type = 'square'; o.frequency.value = f;
+      o.connect(gn); gn.connect(ctx.destination);
+      const t = ctx.currentTime;
+      gn.gain.setValueAtTime(g, t);
+      gn.gain.exponentialRampToValueAtTime(0.001, t + d);
+      o.start(t); o.stop(t + d + .02);
+    } catch (e) {}
+  }
+  function finalBeep() {
+    beep(880, .18, .2);
+    setTimeout(() => beep(880, .18, .2), 260);
+    setTimeout(() => beep(440, .7, .22), 520);
+  }
+
+  // ── 防休眠 ──
+  async function getWake() { try { wl = await navigator.wakeLock.request('screen'); } catch (e) {} }
+  function releaseWake() { try { wl && wl.release(); } catch (e) {} wl = null; }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && (state === 'running' || state === 'finished')) getWake();
+  });
+
+  // ── 全屏 ──
+  function toggleFS() {
+    const d = document, el = d.documentElement;
+    if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+    else (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
+  }
+
+  // ── 提示条 / 鼠标自动隐藏 ──
+  function poke() {
+    hintsEl.classList.remove('hide');
+    body.classList.remove('hidecursor');
+    clearTimeout(hideT);
+    if (state === 'running' || state === 'finished') {
+      hideT = setTimeout(() => { hintsEl.classList.add('hide'); body.classList.add('hidecursor'); }, 2500);
+    }
+  }
+  document.addEventListener('mousemove', poke);
+
+  function flashStatus(t) { statusFlashText = t; statusFlashUntil = Date.now() + 1200; render(); }
+
+  // ── 键盘 / 点击 ──
+  document.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key;
+    if (k === ' ') { e.preventDefault(); state === 'running' ? pause() : start(); }
+    else if (k === 'r' || k === 'R') reset();
+    else if (k === 'f' || k === 'F') toggleFS();
+    else if (k === 'm' || k === 'M') {
+      soundOn = !soundOn;
+      if (soundOn) { ensureAudio(); beep(880, .09, .12); }
+      flashStatus('SOUND ' + (soundOn ? 'ON' : 'OFF'));
+    }
+    else if (/^[1-9]$/.test(k) && state !== 'running') setMinutes(Number(k));
+    poke();
+  });
+  document.addEventListener('click', () => { state === 'running' ? pause() : start(); });
+
+  // 调试/编程接口
+  window.LT = { set: s => { total = s * 1000; durEl.textContent = fmtS(s); reset(); }, start, pause, reset };
+
+  durEl.textContent = fmtS(total / 1000);
+  render(); poke();
+})();
+</script>
+</body>
+</html>
