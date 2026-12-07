@@ -1,14 +1,15 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>5:00 · LT Timer</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!--
-  Lightning Talk 倒计时器（单文件，离线可用）
-  用法：双击打开 → F 进全屏 → 空格开始
-  快捷键：空格 开始/暂停 · R 重置 · F 全屏 · M 声音开关 · 1-9 设定分钟数
-  自定义时长：URL 加 ?t=秒数 或 ?t=分:秒，如 lightning-talk-timer.html?t=3:00
+  Lightning Talk countdown timer (single file, works offline)
+  Usage: open the file -> F for fullscreen -> Space to start
+  Keys: Space start/pause · R reset · F fullscreen · M sound on/off · 1-9 set minutes · L English/中文
+  Custom duration: add ?t=<seconds> or ?t=<min:sec> to the URL, e.g. index.html?t=3:00
+  Language: English by default; ?lang=zh for Chinese (or press L / click the EN|中 toggle)
 -->
 <style>
   :root{ --g:#33ff33; --dim:#0e8a0e; --faint:#062f06; }
@@ -20,7 +21,7 @@
     overflow:hidden; user-select:none; -webkit-user-select:none;
   }
   body.hidecursor{ cursor:none; }
-  /* CRT 扫描线 */
+  /* CRT scanlines */
   body::after{
     content:""; position:fixed; inset:0; pointer-events:none; z-index:9;
     background:repeating-linear-gradient(0deg, rgba(0,0,0,.28) 0 2px, transparent 2px 5px);
@@ -39,23 +40,26 @@
   #hints.hide{ opacity:0; }
   #track{ position:fixed; left:0; right:0; bottom:0; height:1.5vh; background:var(--faint); z-index:2; }
   #fill{ height:100%; width:100%; background:repeating-linear-gradient(90deg, var(--g) 0 .9vw, #000 .9vw 1.15vw); transition:width .12s linear; }
-  /* 最后 1 分钟：慢闪（1Hz） */
+  /* last minute: slow blink (1 Hz) */
   body.warn #time{ animation:blinkW 1s linear infinite; }
   @keyframes blinkW{ 0%{opacity:1} 60%{opacity:1} 61%{opacity:.12} 100%{opacity:.12} }
-  /* 最后 10 秒：快闪（2.5Hz，低于光敏安全阈值 3Hz） */
+  /* last 10 seconds: fast blink (2.5 Hz, below the 3 Hz photosensitivity threshold) */
   body.critical #time{ animation:blinkC .4s linear infinite; }
   @keyframes blinkC{ 0%{opacity:1} 49%{opacity:1} 50%{opacity:.05} 100%{opacity:.05} }
-  /* 暂停态盖过闪烁 */
+  /* paused state overrides blinking */
   body.paused #time{ opacity:.4; animation:none; }
-  /* 运行中冒号每秒脉动 */
+  /* colon pulses once a second while running */
   body.running #time .col{ animation:colb 1s linear infinite; }
   @keyframes colb{ 0%,100%{opacity:1} 50%{opacity:.3} }
   body.warn #time .col, body.critical #time .col{ animation:none; }
-  /* 时间到：整屏反色闪 */
+  /* time up: whole screen flashes inverted */
   body.invert{ background:var(--g); }
   body.invert #time{ color:#000; text-shadow:none; }
   body.invert #status, body.invert #prompt, body.invert #hints{ color:#003300; }
   body.invert #prompt .cur{ background:#003300; }
+  #lang{ position:fixed; top:1.6vh; right:1.6vw; font-size:2.1vh; color:var(--dim); z-index:3; cursor:pointer; letter-spacing:.05em; }
+  #lang b{ color:var(--g); font-weight:400; }
+  body.invert #lang, body.invert #lang b{ color:#003300; }
   body.invert::after{ background:repeating-linear-gradient(0deg, rgba(255,255,255,.22) 0 2px, transparent 2px 5px); }
 </style>
 </head>
@@ -65,7 +69,8 @@
   <div id="time"></div>
   <div id="status"></div>
 </main>
-<div id="hints">空格 开始/暂停 &nbsp;·&nbsp; R 重置 &nbsp;·&nbsp; F 全屏 &nbsp;·&nbsp; M 声音 &nbsp;·&nbsp; 1–9 设定分钟 &nbsp;·&nbsp; 点击屏幕也可开始/暂停</div>
+<div id="lang" title="Language / 语言 (L)"></div>
+<div id="hints"></div>
 <div id="track"><div id="fill"></div></div>
 
 <script>
@@ -76,8 +81,28 @@
   const fillEl = document.getElementById('fill');
   const durEl = document.getElementById('dur');
   const hintsEl = document.getElementById('hints');
+  const langEl = document.getElementById('lang');
 
-  let total = 300000;               // 默认 5 分钟（毫秒）
+  // ── i18n: English by default, ?lang=zh or L key for Chinese ──
+  const I18N = {
+    en: { ready: 'READY · PRESS SPACE',
+          hints: 'Space start/pause &nbsp;·&nbsp; R reset &nbsp;·&nbsp; F fullscreen &nbsp;·&nbsp; M sound &nbsp;·&nbsp; 1–9 set minutes &nbsp;·&nbsp; L 中文 &nbsp;·&nbsp; click to start/pause' },
+    zh: { ready: 'READY · 按 空格 开始',
+          hints: '空格 开始/暂停 &nbsp;·&nbsp; R 重置 &nbsp;·&nbsp; F 全屏 &nbsp;·&nbsp; M 声音 &nbsp;·&nbsp; 1–9 设定分钟 &nbsp;·&nbsp; L English &nbsp;·&nbsp; 点击屏幕也可开始/暂停' },
+  };
+  let lang = (new URLSearchParams(location.search).get('lang') || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  try { if (!location.search.includes('lang=')) { const s = localStorage.getItem('lt-lang'); if (s === 'zh' || s === 'en') lang = s; } } catch (e) {}
+  const T = () => I18N[lang];
+  function applyLang() {
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    hintsEl.innerHTML = T().hints;
+    langEl.innerHTML = lang === 'zh' ? 'EN | <b>中</b>' : '<b>EN</b> | 中';
+    try { localStorage.setItem('lt-lang', lang); } catch (e) {}
+  }
+  function toggleLang() { lang = lang === 'zh' ? 'en' : 'zh'; applyLang(); render(); }
+  langEl.addEventListener('click', e => { e.stopPropagation(); toggleLang(); });
+
+  let total = 300000;               // default 5 minutes (ms)
   let remain = total;
   let state = 'idle';               // idle | running | paused | finished
   let endAt = 0, finishedAt = 0;
@@ -86,7 +111,7 @@
   let wl = null, invertTimer = null, hideT = null;
   let statusFlashText = '', statusFlashUntil = 0;
 
-  // URL 参数 ?t=180 或 ?t=3:00
+  // URL parameter ?t=180 or ?t=3:00
   const q = new URLSearchParams(location.search).get('t');
   if (q) {
     let sec = 0;
@@ -118,7 +143,7 @@
 
     let st;
     if (Date.now() < statusFlashUntil) st = statusFlashText;
-    else st = state === 'idle' ? 'READY · 按 空格 开始'
+    else st = state === 'idle' ? T().ready
         : state === 'paused' ? '‖ PAUSED'
         : state === 'finished' ? '■ TIME UP ■' : '';
     if (statusEl.textContent !== st) statusEl.textContent = st;
@@ -182,7 +207,7 @@
     render();
   }, 100);
 
-  // ── 声音（默认关，按 M 开）──
+  // ── sound (off by default, M toggles) ──
   function ensureAudio() {
     if (ctx || !soundOn) return;
     try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
@@ -205,21 +230,21 @@
     setTimeout(() => beep(440, .7, .22), 520);
   }
 
-  // ── 防休眠 ──
+  // ── keep the screen awake ──
   async function getWake() { try { wl = await navigator.wakeLock.request('screen'); } catch (e) {} }
   function releaseWake() { try { wl && wl.release(); } catch (e) {} wl = null; }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && (state === 'running' || state === 'finished')) getWake();
   });
 
-  // ── 全屏 ──
+  // ── fullscreen ──
   function toggleFS() {
     const d = document, el = d.documentElement;
     if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
     else (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
   }
 
-  // ── 提示条 / 鼠标自动隐藏 ──
+  // ── hint bar / auto-hide cursor ──
   function poke() {
     hintsEl.classList.remove('hide');
     body.classList.remove('hidecursor');
@@ -232,7 +257,7 @@
 
   function flashStatus(t) { statusFlashText = t; statusFlashUntil = Date.now() + 1200; render(); }
 
-  // ── 键盘 / 点击 ──
+  // ── keyboard / click ──
   document.addEventListener('keydown', e => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key;
@@ -244,16 +269,17 @@
       if (soundOn) { ensureAudio(); beep(880, .09, .12); }
       flashStatus('SOUND ' + (soundOn ? 'ON' : 'OFF'));
     }
+    else if (k === 'l' || k === 'L') toggleLang();
     else if (/^[1-9]$/.test(k) && state !== 'running') setMinutes(Number(k));
     poke();
   });
   document.addEventListener('click', () => { state === 'running' ? pause() : start(); });
 
-  // 调试/编程接口
+  // scripting interface
   window.LT = { set: s => { total = s * 1000; durEl.textContent = fmtS(s); reset(); }, start, pause, reset };
 
   durEl.textContent = fmtS(total / 1000);
-  render(); poke();
+  applyLang(); render(); poke();
 })();
 </script>
 </body>

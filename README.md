@@ -23,9 +23,12 @@ Open `index.html` in any browser (or use the live link), press **F** for fullscr
 | F | Fullscreen |
 | M | Sound on/off (beeps at 1 minute left and at zero) |
 | 1–9 | Set duration in minutes |
+| L | Switch language (English / 中文) |
 
 Custom duration via URL: `?t=120` (seconds) or `?t=2:00` (min:sec), e.g.
 https://richardlinq.github.io/lightning-talk-timer/?t=2:00
+
+The interface is in English by default. Switch to Chinese with **L**, the `EN | 中` toggle in the top-right corner, or `?lang=zh` in the URL; the choice is remembered in the browser.
 
 Default is 5 minutes. No dependencies, no network needed.
 
